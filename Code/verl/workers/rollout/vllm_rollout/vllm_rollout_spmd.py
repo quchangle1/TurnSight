@@ -1,0 +1,777 @@
+# Copyright 2024 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""
+The vllm_rollout that can be applied in different backend
+When working with FSDP:
+- Use DTensor weight loader (recommended) or HF weight loader
+- Utilize state_dict from the FSDP to synchronize the weights among tp ranks in vLLM
+When working with Megatron:
+- Use Megatron weight loader
+- During training, only the current pp stage holds the parameters
+- Before inference, broadcast the parameters of the current pp rank
+  to all other pp ranks (all pp ranks holds all the parameters)
+- Bind the parameters to the inference engine
+- Do inference in tp. pp is treated as additional dp
+- After inference, all the parameters that doesn't belong to this pp rank is freed.
+"""
+
+import logging
+import os
+from contextlib import contextmanager
+from copy import deepcopy
+from typing import Any, Dict, List, Union
+
+from func_timeout import func_set_timeout, FunctionTimedOut
+
+import numpy as np
+import torch
+import torch.distributed
+from omegaconf import DictConfig, OmegaConf
+from tensordict import TensorDict
+from vllm import LLM, SamplingParams
+from vllm.distributed import parallel_state as vllm_ps
+from vllm.worker.worker_base import WorkerWrapperBase
+
+import json
+import datetime
+import hashlib
+from verl import DataProto
+from verl.third_party.vllm import vllm_version
+from verl.utils.debug import GPUMemoryLogger
+from verl.utils.torch_functional import get_response_mask, pad_2d_list_to_length
+from verl.workers.rollout.base import BaseRollout
+
+
+@func_set_timeout(10)
+def call_function(name, arguments, code, **kwargs):
+    exec(code)
+    predict = eval(name)(**arguments, **kwargs)
+    if type(predict) == dict or type(predict) == list:
+        predict = json.dumps(predict, ensure_ascii=False)
+    elif type(predict) != str:
+        predict = str(predict)
+    return predict
+
+def parse_tool_calls(text: str):
+    """Parse tool calls from LLM output text"""
+    start_tool = '<tool_call>'
+    end_tool = '</tool_call>'
+    start = text.find(start_tool)
+
+    if start == -1:
+        return None, text.strip()
+    
+    content = text[:start].strip() if start != 0 else ''
+    tool_calls = []
+    tool_sections = text[start:].split(end_tool)
+    
+    for tool_call in tool_sections:
+        tool_call = tool_call.strip()
+        if tool_call.startswith(start_tool):
+            try:
+                tool_call = tool_call[len(start_tool):].strip()
+                tool_call = json.loads(tool_call)
+                if tool_call.get("name"):
+                    if not isinstance(tool_call['arguments'], dict):
+                        tool_call['arguments'] = json.loads(tool_call['arguments'])
+                    
+                    tool_calls.append({
+                        "type": "function",
+                        "function": {
+                            "name": tool_call['name'],
+                            "arguments": json.dumps(tool_call['arguments'], ensure_ascii=False)
+                        }
+                    })
+            except Exception as e:
+                logger.warning(f"Failed to parse tool call: {e}")
+                continue
+    
+    return tool_calls, content
+
+
+def get_feedback(tool_calls, codes, **kwargs):
+    res = []
+    codes = json.loads(codes)
+    for tool_call in tool_calls:
+        try:
+            if not isinstance(tool_call, dict):
+                raise ValueError(f"tool_call should be dict, got {type(tool_call)}")
+                
+            if 'function' not in tool_call:
+                raise ValueError("Missing 'function' key in tool_call")
+                
+            func_info = tool_call['function']
+            if not isinstance(func_info, dict):
+                raise ValueError(f"'function' should be dict, got {type(func_info)}")
+                
+            tool_name = func_info.get('name')
+            if not tool_name:
+                raise ValueError("Missing tool name")
+
+            tool_args_str = func_info.get('arguments', '{}')
+            if not isinstance(tool_args_str, str):
+                tool_args_str = str(tool_args_str)
+            
+            tool_args = json.loads(tool_args_str)
+            code = codes.get(tool_name)
+            
+            if not code:
+                raise ValueError(f"No code found for tool {tool_name}")
+
+            feedback = call_function(tool_name, tool_args, code, **kwargs)
+            res.append({"role": "tool", "content": feedback})
+            
+        except FunctionTimedOut as e:
+            res.append({"role": "tool", "content": f"Timeout when calling {tool_name}: {str(e)}"})
+        except json.JSONDecodeError as e:
+            res.append({"role": "tool", "content": f"Invalid arguments format for {tool_name}: {str(e)}"})
+        except Exception as e:
+            res.append({"role": "tool", "content": f"an error occured when call {tool_name}: {str(e)}"})
+
+    return res
+
+logger = logging.getLogger(__file__)
+logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+# TODO
+# 1. support pp in vllm
+# 2. passing tokenizer is not necessary? no encoding/decoding is happending here
+# 3. simplify init logics
+
+
+# NOTE(sgm): add for verl. We can optimize it by making the dataloader yield List[int] without padding.
+def _pre_process_inputs(pad_token_id, prompt_token_ids: torch.Tensor) -> List[int]:
+    # remove the left padding in the prompt token_id
+    # pad_token_id = self.llm_engine.tokenizer.pad_token_id if self.llm_engine.tokenizer.pad_token_id
+    # is not None else self.llm_engine.tokenizer.eos_token_id
+    non_pad_index = torch.nonzero(prompt_token_ids != pad_token_id, as_tuple=False)[0][0]
+    token_ids = prompt_token_ids[non_pad_index:].tolist()
+    return token_ids
+
+
+def _repeat_interleave(value: Union[torch.Tensor, np.ndarray], repeats: int) -> Union[torch.Tensor, List[Any]]:
+    if isinstance(value, torch.Tensor):
+        return value.repeat_interleave(repeats, dim=0)
+    else:
+        return np.repeat(value, repeats, axis=0)
+
+
+class vLLMRollout(BaseRollout):
+    def __init__(self, model_path: str, config: DictConfig, tokenizer, model_hf_config, **kwargs):
+        """A vLLM rollout. It requires the module is supported by the vllm.
+
+        Args:
+            module: module here follows huggingface APIs
+            config: DictConfig
+            tokenizer: the task/model tokenizer
+            model_hf_config: the huggingface config to initiallize the generating model in vllm
+            **kwargs: train_tp, for Megatron Backend to initialize hybrid engine (zero redundancy) process group
+        """
+        super().__init__()
+        self.config = config
+        assert not (not config.enforce_eager and config.free_cache_engine), "disable CUDA graph (enforce_eager = False) if free cache engine"
+
+        tensor_parallel_size = self.config.get("tensor_model_parallel_size", 1)
+        assert tensor_parallel_size <= torch.distributed.get_world_size(), "tensor parallel size should be less than or equal to the world size"
+        max_num_batched_tokens = self.config.get("max_num_batched_tokens", 8192)
+
+        if kwargs.get("train_tp") is not None:
+            # deployed with megatron
+            import os
+
+            os.environ["CUDA_TIMER_STREAM_KAFKA_ENABLE"] = "0"
+            os.environ["MEGATRON_IMPORT_TIMERS"] = "0"
+            if vllm_version in (
+                "0.5.4",
+                "0.6.3",
+            ):
+                train_tp = kwargs.get("train_tp")
+                num_tp_per_train_tp = train_tp // tensor_parallel_size
+                vllm_ps.initialize_parallel_state(tensor_model_parallel_size=tensor_parallel_size, num_tp_per_train_tp=num_tp_per_train_tp)
+            else:
+                vllm_ps.initialize_model_parallel(tensor_model_parallel_size=tensor_parallel_size)
+
+        rope_scaling_config = getattr(model_hf_config, "rope_scaling", None)
+        if not rope_scaling_config:
+            max_position_embeddings = None
+            if hasattr(model_hf_config, "max_position_embeddings"):
+                max_position_embeddings = model_hf_config.max_position_embeddings
+            elif hasattr(model_hf_config, "llm_config") and hasattr(model_hf_config.llm_config, "max_position_embeddings"):
+                max_position_embeddings = model_hf_config.llm_config.max_position_embeddings
+            if max_position_embeddings is None:
+                raise ValueError("max_position_embeddings not found in model_hf_config")
+
+            assert max_position_embeddings >= config.prompt_length + config.response_length, "model context length should be greater than total sequence length"
+
+        max_model_len = int(config.max_model_len or config.prompt_length + config.response_length)
+
+        if max_num_batched_tokens < max_model_len and self.config.enable_chunked_prefill:
+            raise ValueError(
+                "Enable chunked prefill, max_num_batched_tokens is smaller than max_model_len, \
+                             please increase max_num_batched_tokens or disable chunked prefill"
+            )
+
+        trust_remote_code = kwargs.get("trust_remote_code", False)
+        load_format = "dummy" if config.load_format.startswith("dummy") else config.load_format
+
+        limit_mm_per_prompt = None
+        if config.get("limit_images", None):  # support for multi-image data
+            limit_mm_per_prompt = {"image": config.get("limit_images")}
+
+        # copy it to avoid secretly modifying the engine config
+        engine_kwargs = {} if "engine_kwargs" not in config or "vllm" not in config.engine_kwargs else OmegaConf.to_container(deepcopy(config.engine_kwargs.vllm))
+        # For each vLLM engine parameter,
+        # - `None` means not setting it, so we pop it, and leave it to vLLM default value
+        #    (which can vary across different vLLM versions);
+        # - Otherwise it's the desired value we want to explicitly set.
+        engine_kwargs = {key: val for key, val in engine_kwargs.items() if val is not None}
+        if limit_mm_per_prompt is not None:
+            engine_kwargs["limit_mm_per_prompt"] = limit_mm_per_prompt
+        self.inference_engine = LLM(
+            model=model_path,
+            enable_sleep_mode=True,
+            tensor_parallel_size=tensor_parallel_size,
+            distributed_executor_backend="external_launcher",
+            dtype=config.dtype,
+            enforce_eager=config.enforce_eager,
+            gpu_memory_utilization=config.gpu_memory_utilization,
+            disable_custom_all_reduce=True,
+            disable_mm_preprocessor_cache=True,
+            skip_tokenizer_init=False,
+            max_model_len=max_model_len,
+            load_format=load_format,
+            disable_log_stats=config.disable_log_stats,
+            max_num_batched_tokens=max_num_batched_tokens,
+            enable_chunked_prefill=config.enable_chunked_prefill,
+            enable_prefix_caching=True,
+            trust_remote_code=trust_remote_code,
+            seed=config.get("seed", 0),
+            **engine_kwargs,
+        )
+
+        # Offload vllm model to reduce peak memory usage
+        self.inference_engine.sleep(level=1)
+
+        kwargs = dict(
+            n=1,
+            logprobs=0,  # can be set to 0 and let actor to recompute
+            max_tokens=config.response_length,
+        )
+
+        # # we may detokenize the result all together later
+        if vllm_version != "0.3.1":
+            kwargs["detokenize"] = False
+
+        # supporting adding any sampling params from the config file
+        for k in config.keys():
+            if hasattr(SamplingParams(), str(k)):
+                kwargs[k] = config.get(k)
+
+        print(f"kwargs: {kwargs}")
+        self.sampling_params = SamplingParams(**kwargs)
+
+        self.pad_token_id = tokenizer.pad_token_id
+
+    @contextmanager
+    def update_sampling_params(self, **kwargs):
+        # update sampling params
+        old_sampling_params_args = {}
+        if kwargs:
+            for key, value in kwargs.items():
+                if hasattr(self.sampling_params, key):
+                    old_value = getattr(self.sampling_params, key)
+                    old_sampling_params_args[key] = old_value
+                    setattr(self.sampling_params, key, value)
+        yield
+        # roll back to previous sampling params
+        # if len(old_sampling_params_args):
+        for key, value in old_sampling_params_args.items():
+            setattr(self.sampling_params, key, value)
+
+    @GPUMemoryLogger(role="vllm rollout spmd multi-turn", logger=logger)
+    @torch.no_grad()
+    def generate_sequences_multi_turn(self, prompts: DataProto, **kwargs) -> DataProto:
+        """Multi-turn generation with tool calling support.
+        
+        Args:
+            prompts: Input data proto containing prompts and tool information
+            **kwargs: Additional parameters including max_turns (default: 5)
+            
+        Returns:
+            DataProto with final responses after multi-turn interaction
+        """
+        # rebuild vllm cache engine
+        if (
+            vllm_version
+            in (
+                "0.5.4",
+                "0.6.3",
+            )
+            and self.config.free_cache_engine
+        ):
+            self.inference_engine.init_cache_engine()
+
+        max_turns = kwargs.get("max_turns", 10)
+        current_turn = 0
+        
+        idx = prompts.batch["input_ids"]
+        attention_mask = prompts.batch["attention_mask"]
+        position_ids = prompts.batch["position_ids"]
+        non_tensor_batch = prompts.non_tensor_batch
+
+        eos_token_id = prompts.meta_info["eos_token_id"]
+        batch_size = idx.size(0)
+
+        tokenizer = self.inference_engine.get_tokenizer()
+        max_vocab_id = max(tokenizer.get_vocab().values())
+        
+        do_sample = prompts.meta_info.get("do_sample", True)
+        is_validate = prompts.meta_info.get("validate", False)
+        
+        if self.sampling_params.n > 1 and do_sample:
+            idx = _repeat_interleave(idx, self.sampling_params.n)
+            attention_mask = _repeat_interleave(attention_mask, self.sampling_params.n)
+            position_ids = _repeat_interleave(position_ids, self.sampling_params.n)
+            batch_size = batch_size * self.sampling_params.n
+            for key in non_tensor_batch.keys():
+                non_tensor_batch[key] = _repeat_interleave(non_tensor_batch[key], self.sampling_params.n)
+        
+
+        codes = non_tensor_batch["codes"]
+
+        active_mask = torch.ones(batch_size, dtype=torch.bool, device=idx.device)
+        active_indices = torch.arange(batch_size, device=idx.device)
+
+        if "raw_prompt_ids" not in non_tensor_batch:
+            non_tensor_batch["raw_prompt_ids"] = np.array([_pre_process_inputs(self.pad_token_id, idx[i]) for i in range(batch_size)], dtype=object)
+
+        if batch_size != len(non_tensor_batch["raw_prompt_ids"]):
+            raise RuntimeError("vllm sharding manager is not work properly.")
+
+        if "multi_modal_data" in non_tensor_batch:
+            vllm_inputs = []
+            for raw_prompt_ids, multi_modal_data in zip(non_tensor_batch.pop("raw_prompt_ids"), non_tensor_batch.pop("multi_modal_data")):
+                vllm_inputs.append({"prompt_token_ids": raw_prompt_ids.copy().tolist() if isinstance(raw_prompt_ids, np.ndarray) else raw_prompt_ids[:], "multi_modal_data": multi_modal_data})
+        else:
+            vllm_inputs = []
+            for raw_prompt_ids in non_tensor_batch.pop("raw_prompt_ids"):
+                if isinstance(raw_prompt_ids, np.ndarray):
+                    vllm_inputs.append({"prompt_token_ids": raw_prompt_ids.copy().tolist()})
+                else:
+                    vllm_inputs.append({"prompt_token_ids": raw_prompt_ids[:]})  
+
+        for input_data in vllm_inputs:
+            if isinstance(input_data["prompt_token_ids"], np.ndarray):
+                input_data["prompt_token_ids"] = input_data["prompt_token_ids"].tolist()
+            elif not isinstance(input_data["prompt_token_ids"], list):
+                raise TypeError(f"prompt_token_ids must be a list or numpy array, got {type(input_data['prompt_token_ids'])}")
+
+        sampling_kwargs = {
+            "n": 1,  
+            "best_of": self.sampling_params.best_of,
+            "top_p": self.sampling_params.top_p,
+            "top_k": self.sampling_params.top_k,
+            "min_p": self.sampling_params.min_p,
+            "temperature": self.sampling_params.temperature,
+            "presence_penalty": self.sampling_params.presence_penalty,
+            "frequency_penalty": self.sampling_params.frequency_penalty
+        }
+        
+        if not do_sample:
+            sampling_kwargs.update({
+                "best_of": 1,
+                "top_p": 1.0,
+                "top_k": -1,
+                "min_p": 0.0,
+                "temperature": 0
+            })
+        elif is_validate:
+            sampling_kwargs.update({
+                "top_k": self.config.val_kwargs.top_k,
+                "top_p": self.config.val_kwargs.top_p,
+                "temperature": self.config.val_kwargs.temperature
+            })
+        active_mask = torch.ones(batch_size, dtype=torch.bool, device=idx.device)
+        full_trajectory = [[] for _ in range(batch_size)]
+        token_types = [[] for _ in range(batch_size)]
+        tool_interactions = [[] for _ in range(batch_size)]
+        # Per-turn boundaries: for each sample, list of (turn, resp_start, resp_end, tool_start, tool_end)
+        # All indices are relative to the response tensor (full_trajectory)
+        turn_boundaries = [[] for _ in range(batch_size)]
+        
+        while current_turn < max_turns and active_mask.any():
+            current_turn += 1
+            active_inputs = []
+            active_indices = torch.nonzero(active_mask).flatten().tolist()
+
+            print(f"step {current_turn} start, active task: {len(active_indices)}!")
+
+            id_to_remove = []
+            for i in active_indices:
+                if len(vllm_inputs[i]["prompt_token_ids"]) >20000:
+                    active_mask[i] = False
+                    id_to_remove.append(i)
+                    continue
+                active_inputs.append(vllm_inputs[i])
+                
+            for i in id_to_remove:
+                active_indices.remove(i)
+            
+            sampling_kwargs.update({
+                "max_tokens": 4096
+            })
+
+            with self.update_sampling_params(**sampling_kwargs):
+                outputs = self.inference_engine.generate(
+                    prompts=active_inputs,
+                    sampling_params=self.sampling_params,
+                    use_tqdm=False,
+                )
+
+            new_active_mask = torch.zeros_like(active_mask)
+            for idx_in_outputs, i in enumerate(active_indices):
+                output = outputs[idx_in_outputs]
+                token_ids = output.outputs[0].token_ids
+
+                # Filter out token ids beyond tokenizer vocab range (padding tokens in embedding)
+                token_ids = [t for t in token_ids if t <= max_vocab_id]
+
+                text = tokenizer.decode(token_ids, skip_special_tokens=True)
+
+                # Record turn boundary: model response starts here in full_trajectory
+                resp_start = len(full_trajectory[i])
+                full_trajectory[i].extend(token_ids)
+                token_types[i].extend([1] * len(token_ids))
+                resp_end = len(full_trajectory[i])  # model tokens end
+
+                tool_calls, _ = parse_tool_calls(text)
+                if tool_calls:
+                    sample_codes = codes[i]
+                    feedback = get_feedback(tool_calls, sample_codes)
+
+                    # Record tool interactions for self-distillation teacher context
+                    # Strip thinking content, only keep tool call part
+                    tool_call_start = text.find('<tool_call>')
+                    tool_calls_text_clean = text[tool_call_start:] if tool_call_start != -1 else text
+                    tool_interactions[i].append({
+                        "turn": current_turn,
+                        "tool_calls_text": tool_calls_text_clean,
+                        "tool_responses": [fb['content'] for fb in feedback],
+                    })
+
+                    tool_response = "<|im_start|>user\n"
+                    for fb in feedback:
+                        tool_response += f"<tool_response>\n{fb['content']}\n</tool_response>\n"
+
+                    if current_turn < max_turns:
+                        tool_response += "<|im_end|>\n<|im_start|>assistant\n"
+                    else:
+                        tool_response += "<|im_end|>"
+                    tool_tokens = tokenizer.encode(tool_response)
+
+                    tool_start = len(full_trajectory[i])
+                    full_trajectory[i].extend(tool_tokens)
+                    token_types[i].extend([0] * len(tool_tokens))
+                    tool_end = len(full_trajectory[i])
+
+                    # Record boundary with tool info
+                    turn_boundaries[i].append({
+                        "turn": current_turn,
+                        "resp_start": resp_start,
+                        "resp_end": resp_end,
+                        "tool_start": tool_start,
+                        "tool_end": tool_end,
+                    })
+
+                    vllm_inputs[i]["prompt_token_ids"].extend(token_ids + tool_tokens)
+
+                    new_active_mask[i] = True
+                else:
+                    # Final turn (no tool call)
+                    turn_boundaries[i].append({
+                        "turn": current_turn,
+                        "resp_start": resp_start,
+                        "resp_end": resp_end,
+                        "tool_start": -1,
+                        "tool_end": -1,
+                    })
+                    new_active_mask[i] = False
+
+            active_mask = new_active_mask
+
+        valid_length = [[] for _ in range(batch_size)]
+        for i in range(batch_size):
+            valid_length[i] = len(full_trajectory[i]) if len(full_trajectory[i])<self.config.response_length else self.config.response_length
+
+        valid_length = torch.tensor(valid_length, dtype=torch.long, device=idx.device)
+
+        
+        trajectory_tokens = pad_2d_list_to_length(
+            full_trajectory,
+            self.pad_token_id,
+            max_length=self.config.response_length
+        ).to(idx.device)
+        
+        type_mask = pad_2d_list_to_length(
+            token_types,
+            0,  
+            max_length=self.config.response_length
+        ).to(idx.device)
+        
+        full_sequence = torch.cat([idx, trajectory_tokens], dim=-1)
+        
+        traj_length = trajectory_tokens.size(1)
+        delta_pos = torch.arange(1, traj_length + 1, device=position_ids.device)
+        delta_pos = delta_pos.unsqueeze(0).expand(batch_size, -1)
+        if position_ids.dim() == 3:  
+            delta_pos = delta_pos.view(batch_size, 1, -1).expand(batch_size, 3, -1)
+
+        traj_pos_ids = position_ids[..., -1:] + delta_pos
+        position_ids = torch.cat([position_ids, traj_pos_ids], dim=-1)
+        
+        traj_attention_mask = (type_mask == 1).to(dtype=attention_mask.dtype)
+        attention_mask = torch.cat((attention_mask, traj_attention_mask), dim=-1)
+        
+
+        print(valid_length)
+        batch = TensorDict(
+            {
+                "prompts": idx,
+                "responses": trajectory_tokens, 
+                "input_ids": full_sequence,
+                "attention_mask": attention_mask,
+                "position_ids": position_ids,
+                "valid_length": valid_length
+            },
+            batch_size=batch_size,
+        )
+
+        if (
+            vllm_version
+            in (
+                "0.5.4",
+                "0.6.3",
+            )
+            and self.config.free_cache_engine
+        ):
+            self.inference_engine.free_cache_engine()
+
+        # Force 1D object array to avoid numpy inferring 2D when all sublists are same length
+        ti_arr = np.empty(len(tool_interactions), dtype=object)
+        for idx, ti in enumerate(tool_interactions):
+            ti_arr[idx] = ti
+        non_tensor_batch["tool_interactions"] = ti_arr
+
+        tb_arr = np.empty(len(turn_boundaries), dtype=object)
+        for idx, tb in enumerate(turn_boundaries):
+            tb_arr[idx] = tb
+        non_tensor_batch["turn_boundaries"] = tb_arr
+        result_proto = DataProto(batch=batch, non_tensor_batch=non_tensor_batch)
+        print("vllm rollout spmd end")
+        return result_proto
+
+    @GPUMemoryLogger(role="vllm rollout spmd", logger=logger)
+    @torch.no_grad()
+    def generate_sequences(self, prompts: DataProto, **kwargs) -> DataProto:
+        is_validate = prompts.meta_info.get("validate", False)
+        return self.generate_sequences_multi_turn(prompts=prompts)
+        # rebuild vllm cache engine
+        if (
+            vllm_version
+            in (
+                "0.5.4",
+                "0.6.3",
+            )
+            and self.config.free_cache_engine
+        ):
+            self.inference_engine.init_cache_engine()
+
+        idx = prompts.batch["input_ids"]  
+        attention_mask = prompts.batch["attention_mask"]
+        position_ids = prompts.batch["position_ids"]
+
+        eos_token_id = prompts.meta_info["eos_token_id"]
+
+        batch_size = idx.size(0)
+
+        non_tensor_batch = prompts.non_tensor_batch
+        if "raw_prompt_ids" not in non_tensor_batch:
+            non_tensor_batch["raw_prompt_ids"] = np.array([_pre_process_inputs(self.pad_token_id, idx[i]) for i in range(batch_size)], dtype=object)
+
+        if batch_size != len(non_tensor_batch["raw_prompt_ids"]):
+            raise RuntimeError("vllm sharding manager is not work properly.")
+
+        if "multi_modal_data" in non_tensor_batch:
+            vllm_inputs = []
+            for raw_prompt_ids, multi_modal_data in zip(non_tensor_batch.pop("raw_prompt_ids"), non_tensor_batch.pop("multi_modal_data")):
+                vllm_inputs.append({"prompt_token_ids": raw_prompt_ids, "multi_modal_data": multi_modal_data})
+        else:
+            vllm_inputs = [{"prompt_token_ids": raw_prompt_ids} for raw_prompt_ids in non_tensor_batch.pop("raw_prompt_ids")]
+
+        for input_data in vllm_inputs:
+            if isinstance(input_data["prompt_token_ids"], np.ndarray):
+                input_data["prompt_token_ids"] = input_data["prompt_token_ids"].tolist()
+            elif not isinstance(input_data["prompt_token_ids"], list):
+                raise TypeError(f"prompt_token_ids must be a list or numpy array, got {type(input_data['prompt_token_ids'])}")
+
+        do_sample = prompts.meta_info.get("do_sample", True)
+        is_validate = prompts.meta_info.get("validate", False)
+        if not do_sample:
+            kwargs = {
+                "best_of": 1,
+                "top_p": 1.0,
+                "top_k": -1,
+                "min_p": 0.0,
+                "temperature": 0,
+                "n": 1,  # if greedy, only 1 response
+            }
+        elif is_validate:
+            # TODO: try **
+            kwargs = {
+                "top_k": self.config.val_kwargs.top_k,
+                "top_p": self.config.val_kwargs.top_p,
+                "temperature": self.config.val_kwargs.temperature,
+                "n": 1,  # if validate, already repeat in ray_trainer
+            }
+
+        # users can customize different sampling_params at different run
+        with self.update_sampling_params(**kwargs):
+            outputs = self.inference_engine.generate(
+                prompts=vllm_inputs,  # because we have already convert it to prompt token id
+                sampling_params=self.sampling_params,
+                use_tqdm=False,
+            )
+
+            # TODO(sgm): disable logprob when recompute_log_prob is enable
+            # if n = 1: (bs, response_length) ; if n > 1: (bs * n, response_length)
+
+            response = []
+            for output in outputs:
+                for sample_id in range(len(output.outputs)):
+                    response.append(output.outputs[sample_id].token_ids)
+
+            response = pad_2d_list_to_length(response, self.pad_token_id, max_length=self.config.response_length).to(idx.device)
+
+            if self.sampling_params.n > 1 and do_sample:
+                idx = _repeat_interleave(idx, self.sampling_params.n)
+                attention_mask = _repeat_interleave(attention_mask, self.sampling_params.n)
+                position_ids = _repeat_interleave(position_ids, self.sampling_params.n)
+                batch_size = batch_size * self.sampling_params.n
+                # if "multi_modal_inputs" in non_tensor_batch.keys():
+                #     non_tensor_batch["multi_modal_inputs"] = _repeat_interleave(non_tensor_batch["multi_modal_inputs"], self.sampling_params.n)
+                # # NOTE(linjunrong): for multi-turn https://github.com/volcengine/verl/pull/1037
+                # if "tools_kwargs" in non_tensor_batch.keys():
+                #     non_tensor_batch["tools_kwargs"] = _repeat_interleave(non_tensor_batch["tools_kwargs"], self.sampling_params.n)
+                for key in non_tensor_batch.keys():
+                    non_tensor_batch[key] = _repeat_interleave(non_tensor_batch[key], self.sampling_params.n)
+
+            seq = torch.cat([idx, response], dim=-1)
+
+        response_length = response.size(1)
+        delta_position_id = torch.arange(1, response_length + 1, device=position_ids.device)
+        delta_position_id = delta_position_id.unsqueeze(0).expand(batch_size, -1)
+        if position_ids.dim() == 3:  # qwen2vl mrope
+            delta_position_id = delta_position_id.view(batch_size, 1, -1).expand(batch_size, 3, -1)
+
+        # TODO(sgm): fix position_ids on right_pad
+        # prompt: left pad + response: right pad
+        # attention_mask: [0,0,0,0,1,1,1,1, | 1,1,1,0,0,0,0,0]
+        # position_ids:   [0,0,0,0,0,1,2,3, | 4,5,6,7,8,9,10,11]
+        response_position_ids = position_ids[..., -1:] + delta_position_id
+        position_ids = torch.cat([position_ids, response_position_ids], dim=-1)
+        response_attention_mask = get_response_mask(response_id=response, eos_token=eos_token_id, dtype=attention_mask.dtype)
+        attention_mask = torch.cat((attention_mask, response_attention_mask), dim=-1)
+
+        # all the tp ranks should contain the same data here. data in all ranks are valid
+        batch = TensorDict(
+            {
+                "prompts": idx,
+                "responses": response,
+                "input_ids": seq,  # here input_ids become the whole sentences
+                # 'old_log_probs': log_probs, # we will recompute old log prob with actor
+                "attention_mask": attention_mask,
+                "position_ids": position_ids,
+            },
+            batch_size=batch_size,
+        )
+
+        # free vllm cache engine
+        if (
+            vllm_version
+            in (
+                "0.5.4",
+                "0.6.3",
+            )
+            and self.config.free_cache_engine
+        ):
+            self.inference_engine.free_cache_engine()
+
+        return DataProto(batch=batch, non_tensor_batch=non_tensor_batch)
+
+    
+
+class vLLMAsyncRollout:
+    """vLLMAsyncRollout is a thin wrapper of WorkerWrapperBase,
+    which is engine in single worker process.
+    """
+
+    def __init__(self, *args, **kwargs):
+        # Engine is deferred to be initialized in init_worker
+        self.inference_engine: WorkerWrapperBase = None
+        self.sharding_manager = None
+        self.is_sleep = False
+
+    def init_worker(self, all_kwargs: List[Dict[str, Any]]):
+        """Initialize worker engine."""
+        all_kwargs[0]["rank"] = int(os.environ["RANK"])
+        all_kwargs[0]["local_rank"] = 0
+
+        self.vllm_config = all_kwargs[0]["vllm_config"]
+        self.inference_engine = WorkerWrapperBase(vllm_config=self.vllm_config)
+        self.inference_engine.init_worker(all_kwargs)
+
+    def load_model(self, *args, **kwargs):
+        self.inference_engine.load_model(*args, **kwargs)
+
+        # inference engine is intialized now, update sharding manager
+        self.sharding_manager.inference_engine = self.inference_engine
+        self.sharding_manager.model_runner = self.inference_engine.worker.model_runner
+
+    def sleep(self, *args, **kwargs):
+        """Offload model weights and discard kv cache."""
+        if self.is_sleep:
+            return
+        self.sharding_manager.__exit__(None, None, None)
+        self.is_sleep = True
+
+    def wake_up(self, *args, **kwargs):
+        """Load model weights and build kv cache."""
+        if not self.is_sleep:
+            return
+        self.sharding_manager.__enter__()  # pylint: disable=C2801
+        self.is_sleep = False
+
+    def execute_method(self, method: Union[str, bytes], *args, **kwargs):
+        if method == "init_worker":
+            return self.init_worker(*args, **kwargs)
+        elif method == "load_model":
+            return self.load_model(*args, **kwargs)
+        elif method == "sleep":
+            return self.sleep(*args, **kwargs)
+        elif method == "wake_up":
+            return self.wake_up(*args, **kwargs)
+        else:
+            return self.inference_engine.execute_method(method, *args, **kwargs)
+
+

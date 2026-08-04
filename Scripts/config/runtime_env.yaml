@@ -1,0 +1,12 @@
+excludes: ["/.git/", "/outputs/", "*.pyc", "__pycache__"]
+
+env_vars:
+  TORCH_NCCL_AVOID_RECORD_STREAMS: "1"
+  CUDA_DEVICE_MAX_CONNECTIONS: "1"
+  VLLM_USE_V1: "1"
+  PYTHONPATH: "./Code"
+  WANDB_INIT_TIMEOUT: "300"
+  # Provide your own Weights & Biases API key here, or run `wandb login`
+  # beforehand. Leave unset to disable / use offline mode (WANDB_MODE=offline).
+  # WANDB_API_KEY: ""
+
