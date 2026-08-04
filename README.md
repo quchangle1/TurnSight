@@ -1,17 +1,29 @@
-# 🛠️👀 TurnSight: Turn-Level Hindsight Self-Distillation for Tool-Integrated Reasoning
+<h1 align="center">🛠️👀 TurnSight: Turn-Level Hindsight Self-Distillation for 
+<br>Tool-Integrated Reasoning
 
-TurnSight is a turn-level hindsight self-distillation framework for multi-turn tool-integrated reasoning (TIR). It uses execution hindsight and multi-lookahead teacher selection to provide more informative supervision for each reasoning turn, then integrates the teacher signal with group-normalized, sign-aware advantage weighting.
+</h1>
 
-The implementation is built on top of [VeRL](https://github.com/volcengine/verl) and supports Qwen3-based policy models.
+<div align="center"> 
 
-> If you find this project useful, please consider giving it a star ⭐ on GitHub for the latest updates.
+[![Paper](https://img.shields.io/badge/Paper-arXiv-b31b1b.svg?logo=arxiv)]()
+[![Dataset](https://img.shields.io/badge/Dataset-HuggingFace-yellow?logo=huggingface)](https://huggingface.co/collections/ChangleQu/turnsight)
+[![Model](https://img.shields.io/badge/Model-HuggingFace-yellow?logo=huggingface)](https://huggingface.co/collections/ChangleQu/turnsight)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://www.python.org/downloads/release/python-390/) 
+</div>
+
+<h5 align="center"> If you like our project, please give us a star ⭐ on GitHub for the latest update.</h5>
+
+## 📣 Latest News
+- **[Aug 5, 2026]**: 📄 Our paper is now available on **[arXiv]()**.
+- **[Aug 5, 2026]**: 🔥 We released all our **TurnSight model checkpoints** and **datasets**. Checkout **[🤗 TurnSight](https://huggingface.co/collections/ChangleQu/turnsight)** here.
+- **[Aug 5, 2026]**: 🚀 Full codebase of **TurnSight** released.
 
 ## 📦 Model Zoo
 
 | Model | Download |
 | --- | --- |
-| Qwen3-8B-TurnSight | 🤗 Hugging Face link to be added |
-| Qwen3-4B-TurnSight | 🤗 Hugging Face link to be added |
+| Qwen3-8B-TurnSight | [🤗 HuggingFace](https://huggingface.co/ChangleQu/Qwen3-8B-TurnSight) |
+| Qwen3-4B-TurnSight | [🤗 HuggingFace](https://huggingface.co/ChangleQu/Qwen3-4B-TurnSight) |
 
 ## 💡 Overview
 
