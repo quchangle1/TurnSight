@@ -5,7 +5,7 @@
 
 <div align="center"> 
 
-[![Paper](https://img.shields.io/badge/Paper-arXiv-b31b1b.svg?logo=arxiv)]()
+[![Paper](https://img.shields.io/badge/Paper-arXiv-b31b1b.svg?logo=arxiv)](https://arxiv.org/pdf/2608.04007)
 [![Dataset](https://img.shields.io/badge/Dataset-HuggingFace-yellow?logo=huggingface)](https://huggingface.co/collections/ChangleQu/turnsight)
 [![Model](https://img.shields.io/badge/Model-HuggingFace-yellow?logo=huggingface)](https://huggingface.co/collections/ChangleQu/turnsight)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://www.python.org/downloads/release/python-390/) 
@@ -14,7 +14,7 @@
 <h5 align="center"> If you like our project, please give us a star ⭐ on GitHub for the latest update.</h5>
 
 ## 📣 Latest News
-- **[Aug 5, 2026]**: 📄 Our paper is now available on **[arXiv]()**.
+- **[Aug 5, 2026]**: 📄 Our paper is now available on **[arXiv](https://arxiv.org/pdf/2608.04007)**.
 - **[Aug 5, 2026]**: 🔥 We released all our **TurnSight model checkpoints** and **datasets**. Checkout **[🤗 TurnSight](https://huggingface.co/collections/ChangleQu/turnsight)** here.
 - **[Aug 5, 2026]**: 🚀 Full codebase of **TurnSight** released.
 
@@ -129,7 +129,7 @@ We evaluate **TurnSight** on three benchmark datasets to assess its effectivenes
 @article{qu2026turnsight,
     title={TurnSight: Turn-Level Hindsight Self-Distillation for Tool-Integrated Reasoning},
     author={Qu, Changle and Dai, Sunhao and Cai, Hengyi and Zhou, Yuqi and Chen, Xinran and Simon and Xu, Jun},
-    journal={arXiv preprint arXiv},
+    journal={arXiv preprint arXiv:2608.04007},
     year={2026}
   }
 ```
