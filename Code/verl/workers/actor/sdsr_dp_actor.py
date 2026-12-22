@@ -105,6 +105,8 @@ class SDSRDataParallelPPOActor(DataParallelPPOActor):
                 select_keys.append("student_topk_indices")
         if multi_turn:
             select_keys.append("loss_mask")
+        elif "response_mask" in data.batch:
+            select_keys.append("response_mask")
         if self.config.use_kl_loss:
             select_keys.append("ref_log_prob")
 
@@ -136,6 +138,8 @@ class SDSRDataParallelPPOActor(DataParallelPPOActor):
 
                     if multi_turn:
                         response_mask = mb_dict["loss_mask"][:, -response_length:]
+                    elif "response_mask" in mb_dict:
+                        response_mask = mb_dict["response_mask"]
                     else:
                         response_mask = attention_mask[:, -response_length:]
 
