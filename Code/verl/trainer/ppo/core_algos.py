@@ -626,10 +626,10 @@ def compute_grpo_sd_advantage_v2(
                             delta_t_all[j, i, ts:te] = turn_mean * turn_valid
 
             # Select one teacher by majority sign, then strongest magnitude within that sign.
-            positive_votes = ((delta_t_all > 0) * valid_mask_all).sum(dim=0, keepdim=True)
+            positive_votes = ((delta_t_all >= 0) * valid_mask_all).sum(dim=0, keepdim=True)
             negative_votes = ((delta_t_all < 0) * valid_mask_all).sum(dim=0, keepdim=True)
             majority_positive = positive_votes >= negative_votes
-            majority_sign_mask = torch.where(majority_positive, delta_t_all > 0, delta_t_all < 0)
+            majority_sign_mask = torch.where(majority_positive, delta_t_all >= 0, delta_t_all < 0)
             selection_mask = majority_sign_mask & (valid_mask_all > 0)
 
             magnitudes = delta_t_all.abs().masked_fill(~selection_mask, -1.0)  # [N, bs, rl]
