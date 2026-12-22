@@ -192,37 +192,37 @@ def initial_messages(sample: dict[str, Any], scenario: str) -> list[dict[str, An
 
 def score_sample(sample: dict[str, Any]) -> None:
     sample["answer_correct"] = 0
-    messages = sample.get("messages", [])
-    if not messages:
+    messages = sample.get("messages") or []
+    if not messages or messages[-1].get("role") != "assistant":
         return
 
-    assistant_messages = [message for message in messages if message.get("role") == "assistant"]
-    if not assistant_messages:
+    solution = (messages[-1].get("content") or "").strip()
+    if not solution:
         return
-    solution_text = assistant_messages[-1].get("content", "") or ""
-    if "<answer>" in solution_text:
-        solution_text = solution_text.split("<answer>", 1)[1]
-        solution_text = solution_text.split("</answer>", 1)[0]
+    if "<answer>" in solution:
+        solution = solution.rsplit("<answer>", 1)[1].split("</answer>", 1)[0]
 
-    ground_truth_text = str(sample["answer"])
+    expected = str(sample["answer"]).strip()
     try:
-        if ast.literal_eval(ground_truth_text.strip()) == ast.literal_eval(solution_text.strip()):
-            sample["answer_correct"] = 1
-            return
+        target = ast.literal_eval(expected)
     except (ValueError, SyntaxError):
-        expected = ground_truth_text.removesuffix(".0").lower()
-        actual = solution_text.removesuffix(".0").replace(",", "").lower()
-        if expected in actual:
-            sample["answer_correct"] = 1
-            return
+        target = None
 
-    # Mandatory mode may end immediately after the tool returned the answer.
-    if messages[-1].get("role") == "tool":
-        expected = ground_truth_text.removesuffix(".0").lower()
-        tool_content = str(messages[-1].get("content", ""))
-        actual = tool_content.removesuffix(".0").replace(",", "").lower()
-        if expected in actual:
-            sample["answer_correct"] = 1
+    def matches(text: str) -> bool:
+        text = text.strip()
+        if type(target) in (int, float):
+            try:
+                value = ast.literal_eval(text)
+            except (ValueError, SyntaxError):
+                return False
+            return type(value) in (int, float) and value == target
+        return bool(expected) and expected.casefold() in text.replace(",", "").casefold()
+
+    previous = messages[-2] if len(messages) >= 2 else {}
+    sample["answer_correct"] = int(
+        matches(solution)
+        or (previous.get("role") == "tool" and matches(previous.get("content") or ""))
+    )
 
 
 def build_prompt(
